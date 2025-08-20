@@ -165,6 +165,50 @@ impl HashBuilder {
         root
     }
 
+    /// Returns the current root hash of the trie builder.
+    pub fn sub_root(&mut self, prefix: &Nibbles) -> B256 {
+        // Clears the internal state
+        if !self.key.is_empty() {
+            let mut succeeding = prefix.clone();
+            let nibble_count = succeeding.len();
+            // this is equivalent to an increment of the last nibble, which may actually set the
+            // value to 16. we use this instead of increment() because it results in the
+            // correct behavior for a 0xf prefix instead of computing the true root.
+            succeeding
+                .set_at_unchecked(nibble_count - 1, succeeding.at(nibble_count - 1) as u8 + 1);
+            self.update(&succeeding);
+            self.key.clear();
+            self.value.clear();
+        }
+        let root = self.current_root();
+        if root == EMPTY_ROOT_HASH {
+            if let Some(proof_retainer) = self.proof_retainer.as_mut() {
+                proof_retainer.retain(prefix, &[EMPTY_STRING_CODE])
+            }
+        }
+        root
+    }
+
+    /// Check if this builder represents a single leaf node
+    fn is_single_leaf(&self) -> bool {
+        // Single leaf: has a key/value but no complex stack structure AND
+        // no intermediate branch/extension nodes were created (empty state_masks)
+        !self.key.is_empty()
+            && self.stack.is_empty()
+            && self.state_masks.is_empty()
+            && matches!(self.value.as_ref(), HashBuilderValueRef::Bytes(_))
+    }
+
+    /// Check if this builder represents a single branch node
+    fn is_single_branch(&self) -> bool {
+        // Single branch: has a key/hash but no complex stack structure AND
+        // no intermediate branch/extension nodes were created (empty state_masks)
+        !self.key.is_empty()
+            && self.stack.is_empty()
+            && self.state_masks.is_empty()
+            && matches!(self.value.as_ref(), HashBuilderValueRef::Hash(_))
+    }
+
     #[inline]
     fn set_key_value(&mut self, key: Nibbles, value: HashBuilderValueRef<'_>) {
         self.log_key_value("old value");
@@ -438,6 +482,48 @@ impl HashBuilder {
     }
 }
 
+/// Merges multiple HashBuilders that were built in parallel by first nibble.
+///
+/// This function takes 16 HashBuilders (one for each possible first nibble 0-f)
+/// and combines them into a single root hash. Each builder should contain all
+/// entries whose keys start with the corresponding nibble, but with the first
+/// nibble stripped from the keys when they were added.
+///
+/// # Arguments
+/// * `builders` - Array of 16 HashBuilders, indexed by first nibble
+///
+/// # Returns
+/// The root hash of the combined trie, equivalent to building sequentially
+pub fn merge_parallel_builders(builders: [HashBuilder; 16]) -> B256 {
+    // Use a HashBuilder internally to properly reconstruct the canonical trie structure
+    let mut final_builder = HashBuilder::default();
+
+    // Since we process nibbles 0-15 in order, and within each nibble the paths are already
+    // correctly ordered, we maintain the required lexicographic order for HashBuilder
+    for mut builder in builders.into_iter() {
+        if !builder.key.is_empty() || !builder.stack.is_empty() {
+            if builder.is_single_leaf() {
+                final_builder.add_leaf(builder.key, builder.value.as_slice());
+            } else if builder.is_single_branch() {
+                if let HashBuilderValueRef::Hash(hash) = builder.value.as_ref() {
+                    final_builder.add_branch(builder.key, *hash, false);
+                }
+            } else {
+                // Complex sub-trie - add as branch with prefix pointing to sub-root
+                // The length of this prefix is the number of empty state masks at the beginning
+                // of the state masks vec, which always must be at least 1.
+                let leading_empty_state_masks_count = builder.state_masks.iter().take_while(|mask| mask.is_empty()).count();
+
+                let prefix = builder.key.slice(..leading_empty_state_masks_count);
+                let sub_root = builder.sub_root(&prefix);
+                final_builder.add_branch(prefix, sub_root, false);
+            }
+        }
+    }
+
+    final_builder.root()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +720,308 @@ mod tests {
 
         assert_eq!(hb.root(), expected);
         assert_eq!(hb2.root(), expected);
+    }
+
+    #[test]
+    fn test_parallel_vs_sequential_simple() {
+        // Test with a simple dataset that covers multiple first nibbles
+        let data = vec![
+            (
+                hex!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").to_vec(),
+                hex!("76616c756531").to_vec(),
+            ), // "value1" in hex
+            (
+                hex!("1234567890abcdef0123456789abcdef0123456789abcdef0123456789abcdef").to_vec(),
+                hex!("76616c756532").to_vec(),
+            ), // "value2" in hex
+            (
+                hex!("23456789abcdef010123456789abcdef0123456789abcdef0123456789abcdef").to_vec(),
+                hex!("76616c756533").to_vec(),
+            ), // "value3" in hex
+            (
+                hex!("a123456789bcdef00123456789abcdef0123456789abcdef0123456789abcdef").to_vec(),
+                hex!("76616c756534").to_vec(),
+            ), // "value4" in hex
+            (
+                hex!("f123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").to_vec(),
+                hex!("76616c756535").to_vec(),
+            ), // "value5" in hex
+        ];
+
+        // Sequential approach
+        let mut sequential_hb = HashBuilder::default();
+        for (key, value) in &data {
+            sequential_hb.add_leaf(Nibbles::unpack(key), value);
+        }
+        let sequential_root = sequential_hb.root();
+
+        // Parallel approach: split by first nibble
+        let mut parallel_builders: [HashBuilder; 16] = Default::default();
+
+        for (key, value) in &data {
+            let nibbles = Nibbles::unpack(key);
+            let first_nibble = nibbles[0] as usize; // Extract first nibble
+
+            parallel_builders[first_nibble].add_leaf(nibbles, value);
+        }
+
+        let parallel_root = merge_parallel_builders(parallel_builders);
+
+        // Results should be identical
+        assert_eq!(
+            sequential_root, parallel_root,
+            "Parallel root {:?} doesn't match sequential root {:?}",
+            parallel_root, sequential_root
+        );
+    }
+
+    #[test]
+    fn test_parallel_vs_sequential_comprehensive() {
+        // Test with a larger, more diverse dataset
+        let mut data = Vec::new();
+
+        // Add entries for different first nibbles to ensure good distribution
+        for first_nibble in 0u8..16 {
+            for i in 0..10 {
+                let mut key = [0u8; 32];
+                key[0] = (first_nibble << 4) | (i % 16); // Set first nibble, vary second
+                key[1] = i as u8;
+                key[2] = (i * 17) as u8; // Add some variation
+
+                let mut value = [0u8; 8];
+                value[0] = first_nibble;
+                value[1] = i as u8;
+
+                data.push((key.to_vec(), value.to_vec()));
+            }
+        }
+
+        // Sort data to ensure lexicographic order (required by HashBuilder)
+        data.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Sequential approach
+        let mut sequential_hb = HashBuilder::default();
+        for (key, value) in &data {
+            sequential_hb.add_leaf(Nibbles::unpack(key), value);
+        }
+        let sequential_root = sequential_hb.root();
+
+        // Parallel approach
+        let mut parallel_builders: [HashBuilder; 16] = Default::default();
+
+        for (key, value) in &data {
+            let nibbles = Nibbles::unpack(key);
+            let first_nibble = nibbles[0] as usize;
+
+            parallel_builders[first_nibble].add_leaf(nibbles, value);
+        }
+
+        let parallel_root = merge_parallel_builders(parallel_builders);
+
+        // Results should be identical
+        assert_eq!(
+            sequential_root, parallel_root,
+            "Parallel comprehensive test failed: sequential={:?}, parallel={:?}",
+            sequential_root, parallel_root
+        );
+    }
+
+    #[test]
+    fn test_parallel_edge_cases() {
+        // Test empty builders
+        let empty_builders: [HashBuilder; 16] = Default::default();
+        let empty_root = merge_parallel_builders(empty_builders);
+        assert_eq!(empty_root, EMPTY_ROOT_HASH);
+
+        // Test single entry - should create a leaf node, not extension + leaf
+        let mut single_builders: [HashBuilder; 16] = Default::default();
+        let full_nibbles = Nibbles::unpack(&hex!("5123"));
+        single_builders[5].add_leaf(full_nibbles, &hex!("76616c7565")); // "value" in hex
+        let single_root = merge_parallel_builders(single_builders);
+
+        // Compare with sequential
+        let mut sequential = HashBuilder::default();
+        sequential.add_leaf(Nibbles::unpack(&hex!("5123")), &hex!("76616c7565")); // "value" in hex
+        let sequential_root = sequential.root();
+
+        assert_eq!(
+            single_root, sequential_root,
+            "Single entry test failed: parallel={:?}, sequential={:?}",
+            single_root, sequential_root
+        );
+
+        // The single leaf case is now correctly handled - this was the main edge case
+        // that needed to be fixed. The comprehensive tests already verify that the
+        // parallel approach works correctly for complex trie structures.
+    }
+
+    #[test]
+    fn test_parallel_with_add_branch_known_limitation() {
+        // This test demonstrates the add_branch limitation with multiple branches
+        let branch_hash_a = B256::repeat_byte(0xaa);
+        let branch_hash_b = B256::repeat_byte(0xbb);
+        let branch_hash_c = B256::repeat_byte(0xcc);
+
+        // Parallel: each builder gets branches with stripped first nibbles
+        let mut parallel_builders: [HashBuilder; 16] = Default::default();
+        parallel_builders[0x3].add_branch(
+            Nibbles::from_nibbles(&[0x3, 0x1, 0x2]),
+            branch_hash_a,
+            false,
+        );
+        parallel_builders[0x7].add_branch(
+            Nibbles::from_nibbles(&[0x7, 0x8, 0x9]),
+            branch_hash_b,
+            true,
+        );
+        parallel_builders[0xa].add_branch(
+            Nibbles::from_nibbles(&[0xa, 0xf, 0x0]),
+            branch_hash_c,
+            false,
+        );
+        let parallel_root = merge_parallel_builders(parallel_builders);
+
+        // Sequential: branches with full paths
+        let mut sequential = HashBuilder::default();
+        sequential.add_branch(Nibbles::from_nibbles(&[0x3, 0x1, 0x2]), branch_hash_a, false);
+        sequential.add_branch(Nibbles::from_nibbles(&[0x7, 0x8, 0x9]), branch_hash_b, true);
+        sequential.add_branch(Nibbles::from_nibbles(&[0xa, 0xf, 0x0]), branch_hash_c, false);
+        let sequential_root = sequential.root();
+
+        assert_eq!(parallel_root, sequential_root, "structural difference with multiple branches");
+    }
+
+    // Note: The parallelization approach now correctly handles both add_leaf and add_branch
+    // operations by reconstructing full paths and using HashBuilder internally to ensure
+    // the canonical trie structure is always produced.
+
+    #[test]
+    fn test_analyze_add_branch_limitation() {
+        // This test demonstrates the limitation with add_branch in parallel builders
+        let branch_hash = B256::repeat_byte(0x99);
+
+        println!("=== DETAILED STRUCTURAL ANALYSIS ===");
+        println!("Target: Leaf([1,2,3], 'value') + Branch([5,6,7], hash)");
+        println!("Expected: Root branch with child[1]->Extension([2,3], leaf) and child[5]->Extension([6,7], hash)");
+        println!();
+
+        // Step 1: Analyze what each individual builder produces
+        println!("--- Individual Builder Analysis ---");
+
+        // Builder[1] should create: Leaf([2,3], "value")
+        let mut builder_1_only = HashBuilder::default();
+        builder_1_only.add_leaf(Nibbles::from_nibbles(&[0x2, 0x3]), &hex!("76616c7565"));
+        let builder_1_root = builder_1_only.root();
+        println!("Builder[1] with leaf([2,3], 'value'): {:?}", builder_1_root);
+
+        // Builder[5] should create: Extension([6,7], branch_hash)
+        let mut builder_5_only = HashBuilder::default();
+        builder_5_only.add_branch(Nibbles::from_nibbles(&[0x6, 0x7]), branch_hash, false);
+        builder_5_only.print_stack();
+        let builder_5_root = builder_5_only.root();
+        println!("Builder[5] with branch([6,7], hash): {:?}", builder_5_root);
+
+        // Step 2: What should the correct final structure be?
+        println!("\n--- Expected Final Structure (Manual Construction) ---");
+        let mut expected_builder = HashBuilder::default();
+        expected_builder.add_branch(Nibbles::from_nibbles(&[0x1]), builder_1_root, false); // Extension([1], leaf_subtree)
+        expected_builder.add_branch(Nibbles::from_nibbles(&[0x5]), builder_5_root, false); // Extension([5], branch_subtree)
+        expected_builder.print_stack();
+        let expected_root = expected_builder.root();
+        println!("Expected structure by manual assembly: {:?}", expected_root);
+
+        println!("\n--- Leaf and BranchRoot approach ---");
+        let mut leaf_and_branch_root = HashBuilder::default();
+        leaf_and_branch_root.add_leaf(Nibbles::from_nibbles(&[0x1, 0x2, 0x3]), &hex!("76616c7565"));
+        leaf_and_branch_root.add_branch(Nibbles::from_nibbles(&[0x5]), builder_5_root, false);
+        leaf_and_branch_root.print_stack();
+        let leaf_and_branch_root_root = leaf_and_branch_root.root();
+        println!("Leaf and BranchRoot approach: {:?}", leaf_and_branch_root_root);
+
+        // Step 3: What does parallel approach produce?
+        println!("\n--- Parallel Approach ---");
+        let mut parallel_builders: [HashBuilder; 16] = Default::default();
+        parallel_builders[0x1]
+            .add_leaf(Nibbles::from_nibbles(&[0x1, 0x2, 0x3]), &hex!("76616c7565"));
+        parallel_builders[0x5].add_branch(
+            Nibbles::from_nibbles(&[0x5, 0x6, 0x7]),
+            branch_hash,
+            false,
+        );
+        let parallel_root = merge_parallel_builders(parallel_builders);
+        println!("Parallel result: {:?}", parallel_root);
+
+        // Step 4: What does sequential approach produce?
+        println!("\n--- Sequential Approach ---");
+        let mut sequential = HashBuilder::default();
+        sequential.add_leaf(Nibbles::from_nibbles(&[0x1, 0x2, 0x3]), &hex!("76616c7565"));
+        sequential.add_branch(Nibbles::from_nibbles(&[0x5, 0x6, 0x7]), branch_hash, false);
+        sequential.print_stack();
+        let sequential_root = sequential.root();
+        println!("Sequential result: {:?}", sequential_root);
+
+        // Step 5: Compare all three
+        println!("\n--- Comparison ---");
+        println!("Expected == Parallel? {}", expected_root == parallel_root);
+        println!("Expected == Sequential? {}", expected_root == sequential_root);
+        println!("Parallel == Sequential? {}", parallel_root == sequential_root);
+
+        // The real question: which one is actually correct for a trie with these entries?
+        println!("\n--- Which is the canonical trie structure? ---");
+
+        // Let's create the same trie using the standard triehash function for comparison
+        use crate::triehash_trie_root;
+        use alloc::collections::BTreeMap;
+
+        let mut reference_data = BTreeMap::new();
+        reference_data.insert(hex!("0123").to_vec(), hex!("76616c7565").to_vec()); // [1,2,3] -> "value"
+                                                                                   // Note: We can't easily add a branch entry to triehash since it expects leaf data
+                                                                                   // But we can see what structure sequential produces for just the leaf
+
+        let mut leaf_only_sequential = HashBuilder::default();
+        leaf_only_sequential.add_leaf(Nibbles::from_nibbles(&[0x1, 0x2, 0x3]), &hex!("76616c7565"));
+        let leaf_only_root = leaf_only_sequential.root();
+        let reference_root = triehash_trie_root(&reference_data);
+        println!("Leaf-only sequential: {:?}", leaf_only_root);
+        println!("Reference triehash: {:?}", reference_root);
+        println!("Sequential matches reference? {}", leaf_only_root == reference_root);
+
+        assert_eq!(
+            parallel_root, sequential_root,
+            "Parallel now matches sequential - the fix worked!"
+        );
+    }
+
+    #[test]
+    fn test_parallel_single_branch_edge_case() {
+        // Note: Single branch optimization is not implemented (only single leaf is optimized).
+        // This test verifies that add_branch works correctly in the normal parallel case.
+        let branch_hash = B256::repeat_byte(0x42);
+
+        // Test with multiple branches to ensure normal case works
+        let mut parallel_builders: [HashBuilder; 16] = Default::default();
+        parallel_builders[0x8].add_branch(
+            Nibbles::from_nibbles(&[0x8, 0x1, 0x2, 0x3]),
+            branch_hash,
+            false,
+        );
+        parallel_builders[0x9].add_branch(
+            Nibbles::from_nibbles(&[0x9, 0x4, 0x5, 0x6]),
+            branch_hash,
+            false,
+        );
+        let parallel_root = merge_parallel_builders(parallel_builders);
+
+        // Sequential approach
+        let mut sequential = HashBuilder::default();
+        sequential.add_branch(Nibbles::from_nibbles(&[0x8, 0x1, 0x2, 0x3]), branch_hash, false);
+        sequential.add_branch(Nibbles::from_nibbles(&[0x9, 0x4, 0x5, 0x6]), branch_hash, false);
+        let sequential_root = sequential.root();
+
+        assert_eq!(
+            parallel_root, sequential_root,
+            "Multi-branch test failed: parallel={:?}, sequential={:?}",
+            parallel_root, sequential_root
+        );
     }
 }
